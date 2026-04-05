@@ -1707,5 +1707,6 @@ if __name__ == '__main__':
             db.session.add(admin_db)
             db.session.commit()
             print("Admin created: admin@placement.com / admin123")
+            #
 
     app.run(debug=True, use_reloader=False, port=5001)
