@@ -944,7 +944,7 @@ def get_pending_jobs():
 
 def approve_job(job_id):
     user_id = int(get_jwt_identity())
-    
+
     admin = SystemUser.query.get(user_id)
 
     if admin.system_user_role != "admin":
@@ -1157,5 +1157,6 @@ if __name__ == '__main__':
             db.session.add(admin_db)
             db.session.commit()
             print("Admin created: admin@placement.com / admin123")
+            #
 
     app.run(debug=True, use_reloader=False, port=5001)
