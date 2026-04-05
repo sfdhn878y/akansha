@@ -730,7 +730,7 @@ gap: 14px; }
   color: white; font-size: 14px;
   outline: none;
   transition: border-color 0.2s;
-  -webkit-appearance: none;
+ 
 }
 /* focus pe blue border*/
 .form-group input:focus,

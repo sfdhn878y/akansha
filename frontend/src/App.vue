@@ -1,40 +1,67 @@
 <template>
-  <router-view />
+  <router-view 
+  />
+
 </template>
 
 <script>
-export default {
+
+export default 
+{
   name: "App"
 };
 </script>
 
 <style>
+
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 
 *, *::before, *::after {
   box-sizing: border-box;
+
   margin: 0;
   padding: 0;
+
 }
 
 body {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 
+
+  'Segoe UI', sans-serif;
+
   -webkit-font-smoothing: antialiased;
+
   -moz-osx-font-smoothing: grayscale;
   background: #f8fafc;
+
   color: #1e293b;
 }
 
-::-webkit-scrollbar {
+::-webkit-scrollbar 
+{
   width: 6px;
   height: 6px;
 }
-::-webkit-scrollbar-track { background: #f1f5f9; }
-::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+::-webkit-scrollbar-track { 
+  background: #f1f5f9; }
+::-webkit-scrollbar-thumb {
+   background: #cbd5e1; 
+   border-radius: 3px; 
+   }
 
-a { color: inherit; text-decoration: none; }
+::-webkit-scrollbar-thumb:hover { 
+  background: #94a3b8; }
 
-button { font-family: inherit; }
-input, select, textarea { font-family: inherit; }
+a { color: inherit; 
+
+text-decoration: none
+ }
+
+button {
+   font-family: inherit; 
+   }
+input, select, textarea { 
+  font-family: inherit
+   }
 </style>
