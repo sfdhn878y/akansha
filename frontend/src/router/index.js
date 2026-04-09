@@ -71,29 +71,13 @@ const routes = [
     meta: { role: "student" }
   },
 
-  // student apni applications ka csv export karega yahan se
-  {
-    path: "/student/export",
-    name: "StudentExport",
-    component: () => import("@/views/StudentExport.vue"),
-    meta: { role: "student" }
-  },
+  
 
   // company interview schedule kregi is route se
-  {
-    path: "/schedule-interview/:appId", // kis application ka interview schedule krna h
-    name: "ScheduleInterview",
-    component: () => import("@/views/ScheduleInterview.vue"),
-    meta: { role: "company" }
-  },
+  
 
   // company placement export - csv download
-  {
-    path: "/company/export",
-    name: "CompanyExport",
-    component: () => import("@/views/CompanyExport.vue"),
-    meta: { role: "company" }
-  },
+ 
 
 ];
 

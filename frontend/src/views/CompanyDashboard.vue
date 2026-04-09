@@ -10,7 +10,9 @@
     </div>
 
     <header class="header">
-
+<button @click="downloadCompanyReport" class="btn btn-green">
+  Download Report
+</button>
       <div class="header-left">
 
 
@@ -537,7 +539,36 @@ export default {
         alert(err.response?.data?.msg || "Status update failed.");
       }
     },
+async downloadCompanyReport() {
+  try {
+    const res = await api.get("/company/generate-report");
+    const taskId = res.data.task_id;
+    let done = false;
 
+    while (!done) {
+      await new Promise(r => setTimeout(r, 2000));
+
+      // FIX 1: was /admin/report-status — company user gets 403 there
+      const statusRes = await api.get(`/company/report-status/${taskId}`);
+
+      // FIX 2: was checking .status === "done" but backend was returning .state
+      if (statusRes.data.status === "done") {
+        const url = statusRes.data.download_url;
+        window.open("http://localhost:5001" + url, "_blank");
+        done = true;
+      }
+
+      if (statusRes.data.status === "failed") {
+        alert("Report generation failed");
+        break;
+      }
+    }
+
+  } catch (err) {
+    console.error(err);
+    alert("Error downloading report");
+  }
+},
     // status ke hisaab se CSS class return karo
     getStatusClass(status) {
 

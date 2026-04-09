@@ -1,6 +1,8 @@
 <template>
   <div class="admin-page">
-
+  <button @click="downloadReport" class="download-btn">
+    Download Report
+  </button>
     <!-- loading screen jab tak data aa raha ho -->
     <div v-if="loading" class="loading-overlay">
      
@@ -599,7 +601,33 @@ export default {
 
       }
     },
+async downloadReport() {
+  try {
+    this.loading = true;
+    const res = await api.get("/admin/generate-report");
+    const taskId = res.data.task_id;
+    let finished = false;
 
+    while (!finished) {
+      await new Promise(r => setTimeout(r, 2000));
+      const statusRes = await api.get(`/admin/report-status/${taskId}`);
+
+      if (statusRes.data.status === "done") {
+        window.open("http://localhost:5001" + statusRes.data.download_url, "_blank");
+        finished = true;
+      }
+      if (statusRes.data.status === "failed") {
+        alert("Report generation failed");
+        break;
+      }
+    }
+  } catch (err) {
+    console.error(err);
+    alert("Error downloading report");
+  } finally {
+    this.loading = false;
+  }
+},
     // search computed property handle kar raha hai isliye yahan kuch nahi
     handleSearch() {
 

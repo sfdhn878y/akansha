@@ -48,7 +48,7 @@
               v-model="formData.password"
 
               type="password"
-              placeholder="••••••••"
+              placeholder="123"
               required
             />
           </div>

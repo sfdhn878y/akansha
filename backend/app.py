@@ -1,52 +1,84 @@
-from flask import Flask, request, jsonify
-from flask_cors import CORS
-from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
-from flask_sqlalchemy import SQLAlchemy
-from datetime import datetime
-
-# celery aur redis ke liye imports
-from celery import Celery
-import redis
-import json
 import csv
-import io
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+import os
+from flask_jwt_extended import JWTManager, jwt_required, get_jwt_identity
+
+from celery import Celery
+from flask import Flask, request, jsonify, send_from_directory
+from flask_sqlalchemy import SQLAlchemy
+from flask_cors import CORS
+from werkzeug.security import generate_password_hash, check_password_hash
+from datetime import datetime
+from flask_jwt_extended import jwt_required, get_jwt_identity
+from flask_jwt_extended import JWTManager, create_access_token, get_jwt
+# ---------------- BASIC APP SETUP ----------------
+import csv
+import os
+import smtplib
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from celery import Celery
+from celery.result import AsyncResult
+from datetime import datetime
 
 app = Flask(__name__)
 CORS(app)
 
-# db aur jwt ki config
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///site.db'
-app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.config["JWT_SECRET_KEY"] = "this-is-a-very-strong-secret-key-123456"
-
-# celery config - redis broker use kr rha h
-app.config['CELERY_BROKER_URL'] = 'redis://localhost:6379/0'
-app.config['CELERY_RESULT_BACKEND'] = 'redis://localhost:6379/0'
+app.config["SECRET_KEY"] = "secret"
+app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///site.db"
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
 db = SQLAlchemy(app)
 jwt = JWTManager(app)
-app.secret_key = "123"
 
-# celery instance banana
-celery = Celery(
-    app.name,
-    broker=app.config['CELERY_BROKER_URL'],
-    backend=app.config['CELERY_RESULT_BACKEND']
-)
-celery.conf.update(app.config)
-
-# redis connection - caching ke liye
-try:
-    redis_client = redis.Redis(host='localhost', port=6379, db=1, decode_responses=True)
-    redis_client.ping()  # check kro connected h ya nhi
-
-except:
-    redis_client = None  # redis nhi mila toh None rakhdo
-
-# cache ka time kitni der tak rhega seconds mein
-CACHE_TIME = 300   # 5 min
+# ---------------- EMAIL CONFIG ----------------
+EMAIL_USER = "lazyiitians17@gmail.com"
+EMAIL_PASS = "fbwb fcgb tibh mlpg"
 
 
+# ---------------- CELERY SETUP ----------------
+# ---------------- CELERY SETUP ----------------
+def make_celery(app):
+    celery = Celery(app.import_name)
+    celery.conf.update(
+        broker_url="redis://localhost:6379/0",
+        result_backend="redis://localhost:6379/0",
+        task_track_started=True,
+        result_expires=3600
+    )
+
+    class ContextTask(celery.Task):
+        def __call__(self, *args, **kwargs):
+            with app.app_context():
+                return self.run(*args, **kwargs)
+
+    celery.Task = ContextTask
+    return celery
+
+celery = make_celery(app)
+
+# ---------------- CELERY BEAT SCHEDULE ----------------
+celery.conf.beat_schedule = {
+    "send-report": {
+        "task": "app.send_company_reports_task",
+        "schedule": 60.0
+    },
+    "reminder": {
+        "task": "app.interview_reminder_job",
+        "schedule": 60.0
+    }
+}
+
+
+from flask_caching import Cache
+
+# cache config (using same redis)
+app.config["CACHE_TYPE"] = "RedisCache"
+app.config["CACHE_REDIS_URL"] = "redis://localhost:6379/1"  # use diff db than celery
+
+cache = Cache(app)
 #models
 
 class SystemUser(db.Model):
@@ -136,6 +168,7 @@ class Job(db.Model):
     closed = db.Column(db.Boolean, default=False)
     create = db.Column(db.DateTime, default=datetime.utcnow)
 
+
     company = db.relationship("CompanyProfile", back_populates="jobs")
     applications = db.relationship("Application", back_populates="job")
 
@@ -181,254 +214,285 @@ class Placement(db.Model):
 
     application = db.relationship("Application", back_populates="placement")
 
+# ---------------- CELERY TASKS ----------------
 
-# interview schedule ka model - celery task isko use krega reminder bhejne ke liye
-class InterviewSchedule(db.Model):
+@celery.task(name="app.interview_reminder_job")
+def interview_reminder_job():
+    print("running reminder...")
 
-    __tablename__ = "interview_schedules"
+    applications = Application.query.filter_by(status="Shortlisted").all()
+    if not applications:
+        print("no shortlisted applications")
+        return
 
-    id = db.Column(db.Integer, primary_key=True)
-    application_id = db.Column(db.Integer, db.ForeignKey("applications.id"), nullable=False)
-    student_id = db.Column(db.Integer, db.ForeignKey("student_profiles.id"), nullable=False)
-    job_id = db.Column(db.Integer, db.ForeignKey("jobs.id"), nullable=False)
+    server = smtplib.SMTP("smtp.gmail.com", 587)
+    server.starttls()
+    server.login(EMAIL_USER, EMAIL_PASS)
 
-    interview_date = db.Column(db.Date, nullable=False)
-    interview_time = db.Column(db.String(20))  # "10:30 AM" string rakhna easy h
-    interview_mode = db.Column(db.String(20), default="Online")  # Online ya Offline
+    for app_obj in applications:
+        if not app_obj.student or not app_obj.student.user:
+            continue
 
-    venue = db.Column(db.String(200))  # offline ho toh venue
-    meet_link = db.Column(db.String(300))  # online ho toh link
+        email = app_obj.student.user.email_address
+        name = app_obj.student.user.name
+        company_name = app_obj.job.company.company_name if app_obj.job else ""
+        role = app_obj.job.title if app_obj.job else ""
 
-    salary_offered = db.Column(db.String(50))  # offer letter mein jo salary ho
+        msg = MIMEMultipart()
+        msg["Subject"] = "Interview Update"
+        msg["From"] = EMAIL_USER
+        msg["To"] = email
+        msg.attach(MIMEText(f"""
+Hello {name},
 
-    reminder_sent = db.Column(db.Boolean, default=False)  # reminder bheja ya nhi
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+You are shortlisted!
 
-    application = db.relationship("Application", backref="interview")
+Company: {company_name}
+Role: {role}
 
+Good luck!
+""", "plain"))
 
-# export jobs ka status track krne ke liye
-class ExportJob(db.Model):
+        server.sendmail(EMAIL_USER, email, msg.as_string())
+        print("reminder sent:", email)
 
-    __tablename__ = "export_jobs"
-
-    id = db.Column(db.Integer, primary_key=True)
-    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
-    task_id = db.Column(db.String(200))  # celery task id store hoga yahan
-    export_type = db.Column(db.String(50))  # "applications" ya "placements"
-    status = db.Column(db.String(20), default="pending")  # pending processing done failed
-    file_path = db.Column(db.String(300))  # generated csv ka path
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-
-
-# =============== CELERY TASKS ===============
-
-# interview reminder bhejne ka task
-@celery.task(name="send_interview_reminder")
-def send_interview_reminder(interview_id):
-    with app.app_context():
-        interview = InterviewSchedule.query.get(interview_id)
-
-        if not interview:
-            return {"status": "failed", "msg": "interview not found"}
-
-        student = StudentProfile.query.get(interview.student_id)
-        user = SystemUser.query.get(student.user_id) if student else None
-        job = Job.query.get(interview.job_id)
-
-        if not user or not job:
-            return {"status": "failed", "msg": "user ya job nhi mila"}
-
-        # yahan actual email/sms code aayega
-        # abhi sirf print kar rha hu testing ke liye
-        print(f"[REMINDER] {user.name} ko reminder bheja - Interview: {job.title}")
-        print(f"  Date: {interview.interview_date}, Time: {interview.interview_time}")
-        print(f"  Mode: {interview.interview_mode}")
-
-        if interview.interview_mode == "Online" and interview.meet_link:
-            print(f"  Link: {interview.meet_link}")
-
-        elif interview.interview_mode == "Offline" and interview.venue:
-            print(f"  Venue: {interview.venue}")
-
-        # reminder sent mark kro
-        interview.reminder_sent = True
-        db.session.commit()
-
-        return {"status": "ok", "msg": f"reminder sent to {user.email_address}"}
+    server.quit()
 
 
-# monthly placement report generate krna - company ke liye
-@celery.task(name="generate_placement_report")
-def generate_placement_report(company_id, month, year):
-    with app.app_context():
-        company = CompanyProfile.query.get(company_id)
+@celery.task(name="app.send_company_reports_task")
+def send_company_reports_task():
+    print("running send reports...")
 
-        if not company:
-            return {"status": "failed"}
+    companies = CompanyProfile.query.all()
+    if not companies:
+        print("no companies found")
+        return
 
-        # us month ki saari applications nikalo
-        jobs = Job.query.filter_by(company_id=company_id).all()
-        job_ids = [j.id for j in jobs]
+    server = smtplib.SMTP("smtp.gmail.com", 587)
+    server.starttls()
+    server.login(EMAIL_USER, EMAIL_PASS)
 
-        apps = Application.query.filter(
-            Application.job_id.in_(job_ids)
+    for company in companies:
+        if not company.user:
+            continue
+
+        applications = Application.query.join(Job).filter(
+            Job.company_id == company.id
         ).all()
 
-        total = len(apps)
-        shortlisted = len([a for a in apps if a.status == "Shortlisted"])
-        rejected = len([a for a in apps if a.status == "Rejected"])
-        placed = Placement.query.filter_by(company_id=company_id).count()
+        lines = [f"Placement Report for {company.company_name}", ""]
+        for app_obj in applications:
+            student = app_obj.student
+            job = app_obj.job
+            name = student.user.name if student and student.user else "Unknown"
+            title = job.title if job else "Unknown"
+            lines.append(f"{name} - {title} - {app_obj.status}")
 
-        # html report banana - basic h abhi
-        html = f"""
-        <html><body>
-        <h2>Placement Report - {company.company_name}</h2>
-        <p>Month: {month}/{year}</p>
-        <hr>
-        <p>Total Applications: {total}</p>
-        <p>Shortlisted: {shortlisted}</p>
-        <p>Rejected: {rejected}</p>
-        <p>Placed: {placed}</p>
-        </body></html>
-        """
+        msg = MIMEMultipart()
+        msg["Subject"] = "Placement Report"
+        msg["From"] = EMAIL_USER
+        msg["To"] = company.user.email_address
+        msg.attach(MIMEText("\n".join(lines), "plain"))
 
-        print(f"[REPORT] {company.company_name} ka report generate hua")
-        return {"status": "ok", "html": html, "total": total}
+        server.sendmail(EMAIL_USER, company.user.email_address, msg.as_string())
+        print("report sent:", company.user.email_address)
+
+    server.quit()
 
 
-# CSV export task - student ya company trigger krega
-@celery.task(name="export_csv_task")
-def export_csv_task(export_job_id, user_id, export_type):
-    with app.app_context():
-        export_job = ExportJob.query.get(export_job_id)
+@celery.task(name="app.export_student_apps")
+def export_student_apps(student_id):
+    print(f"exporting apps for student {student_id}...")
 
-        if not export_job:
-            return {"status": "failed"}
+    os.makedirs("exports", exist_ok=True)
+    path = f"exports/student_{student_id}.csv"
 
-        # status processing pe set kro
-        export_job.status = "processing"
-        db.session.commit()
+    apps = Application.query.filter_by(student_id=student_id).all()
 
-        try:
-            output = io.StringIO()
-            writer = csv.writer(output)
+    with open(path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Job", "Company", "Status"])
+        for a in apps:
+            writer.writerow([
+                a.job.title if a.job else "",
+                a.job.company.company_name if a.job else "",
+                a.status
+            ])
 
-            if export_type == "applications":
-                # applications export kro
-                student = StudentProfile.query.filter_by(user_id=user_id).first()
-
-                if not student:
-                    raise Exception("student nhi mila")
-
-                apps = Application.query.filter_by(student_id=student.id).all()
-
-                # csv header
-                writer.writerow(["Sr", "Job Title", "Company", "Status", "Applied On"])
-
-                for i, ap in enumerate(apps, 1):
-                    job = Job.query.get(ap.job_id)
-                    comp = CompanyProfile.query.get(job.company_id) if job else None
-                    writer.writerow([
-                        i,
-                        job.title if job else "",
-                        comp.company_name if comp else "",
-                        ap.status,
-                        ap.apply.strftime("%d-%m-%Y") if ap.apply else ""
-                    ])
-
-            elif export_type == "placements":
-                # placements export kro - company ke liye
-                company = CompanyProfile.query.filter_by(user_id=user_id).first()
-
-                if not company:
-                    raise Exception("company nhi mili")
-
-                placements = Placement.query.filter_by(company_id=company.id).all()
-
-                writer.writerow(["Sr", "Student Name", "Position", "Salary", "Joining Date"])
-
-                for i, pl in enumerate(placements, 1):
-                    stu = StudentProfile.query.get(pl.student_id)
-                    stu_user = SystemUser.query.get(stu.user_id) if stu else None
-                    writer.writerow([
-                        i,
-                        stu_user.name if stu_user else "",
-                        pl.position or "",
-                        pl.salary or "",
-                        pl.joining_date.strftime("%d-%m-%Y") if pl.joining_date else ""
-                    ])
-
-            # csv content save kro
-            csv_content = output.getvalue()
-            file_path = f"/tmp/export_{export_job_id}_{export_type}.csv"
-
-            with open(file_path, 'w') as f:
-                f.write(csv_content)
-
-            # done mark kro
-            export_job.status = "done"
-            export_job.file_path = file_path
-            db.session.commit()
-
-            print(f"[CSV] Export complete: {file_path}")
-            return {"status": "done", "file": file_path}
-
-        except Exception as e:
-            # kuch gadbad ho gayi
-            export_job.status = "failed"
-            db.session.commit()
-            print(f"[CSV] Export fail: {e}")
-            return {"status": "failed", "error": str(e)}
+    print("student export created:", path)
+    return path
 
 
-# =============== CACHE HELPER FUNCTIONS ===============
+@celery.task(name="app.generate_company_report_task")
+def generate_company_report_task(company_id):
+    print(f"generating report for company {company_id}...")
 
-def get_cache(key):
-    # redis se data lena
-    if not redis_client:
-        return None
+    os.makedirs("reports", exist_ok=True)
+    filename = f"company_{company_id}_report.csv"
+    filepath = os.path.join("reports", filename)
 
-    try:
-        data = redis_client.get(key)
+    applications = Application.query.join(Job).filter(
+        Job.company_id == company_id
+    ).all()
 
-        if data:
-            return json.loads(data)
+    with open(filepath, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Company Report"])
+        writer.writerow(["Company ID", company_id])
+        writer.writerow(["Generated", datetime.now()])
+        writer.writerow([])
+        writer.writerow(["Student Name", "Email", "Job", "Status"])
 
-    except:
-        pass  # redis error aaye toh ignore kro
+        for app_obj in applications:
+            student = app_obj.student
+            job = app_obj.job
+            writer.writerow([
+                student.user.name if student and student.user else "",
+                student.user.email_address if student and student.user else "",
+                job.title if job else "",
+                app_obj.status
+            ])
 
-    return None
-
-
-def set_cache(key, data, ttl=CACHE_TIME):
-    # redis mein data store kro
-    if not redis_client:
-        return
-
-    try:
-        redis_client.setex(key, ttl, json.dumps(data))
-
-    except:
-        pass
-
-
-def clear_cache(pattern):
-    # pattern se matching saari keys delete kro
-    if not redis_client:
-        return
-
-    try:
-        keys = redis_client.keys(pattern)
-
-        if keys:
-            redis_client.delete(*keys)
-
-    except:
-        pass
+    print("company report generated:", filename)
+    return filename
 
 
-#routes
+@celery.task(name="app.generate_admin_report_task")
+def generate_admin_report_task():
+    print("generating admin full report...")
+
+    os.makedirs("reports", exist_ok=True)
+    filename = "admin_full_report.csv"
+    filepath = os.path.join("reports", filename)
+
+    applications = Application.query.all()
+
+    with open(filepath, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Full Placement Report"])
+        writer.writerow(["Generated", datetime.now()])
+        writer.writerow([])
+        writer.writerow(["Student Name", "Email", "Company", "Job", "Status", "Applied On"])
+
+        for app_obj in applications:
+            student = app_obj.student
+            job = app_obj.job
+            company = job.company if job else None
+            writer.writerow([
+                student.user.name if student and student.user else "",
+                student.user.email_address if student and student.user else "",
+                company.company_name if company else "",
+                job.title if job else "",
+                app_obj.status,
+                app_obj.apply.strftime("%d-%m-%Y") if app_obj.apply else ""
+            ])
+
+    print("admin report generated:", filename)
+    return filename
+
+
+# ---------------- REPORT ROUTES - COMPANY ----------------
+
+@app.route("/company/generate-report", methods=["GET"])
+@jwt_required()
+def generate_company_report_api():
+    user_id = get_jwt_identity()
+    user = SystemUser.query.get(int(user_id))
+
+    if not user.comp_profile:
+        return jsonify({"error": "Company not found"}), 404
+
+    company = user.comp_profile[0]
+    task = generate_company_report_task.delay(company.id)
+
+    return jsonify({
+        "message": "Company report started",
+        "task_id": task.id
+    }), 202
+
+
+@app.route("/company/report-status/<task_id>", methods=["GET"])
+
+def get_company_report_status(task_id):
+    task = AsyncResult(task_id, app=celery)
+
+    if task.state == "SUCCESS":
+        return jsonify({
+            "status": "done",
+            "download_url": f"/company/download-report/{task.result}"
+        })
+    elif task.state == "FAILURE":
+        return jsonify({"status": "failed"})
+    else:
+        return jsonify({"status": "pending"})
+
+
+@app.route("/company/download-report/<filename>", methods=["GET"])
+
+def download_company_report(filename):
+    return send_from_directory(
+        directory="reports",
+        path=filename,
+        as_attachment=True
+    )
+
+
+# ---------------- REPORT ROUTES - ADMIN ----------------
+
+@app.route("/admin/generate-report", methods=["GET"])
+@jwt_required()
+def admin_generate_report():
+    user_id = get_jwt_identity()
+    admin = SystemUser.query.get(int(user_id))
+
+    if admin.system_user_role != "admin":
+        return jsonify({"msg": "Admin access required"}), 403
+
+    task = generate_admin_report_task.delay()
+
+    return jsonify({
+        "message": "Report generation started",
+        "task_id": task.id
+    }), 202
+
+
+@app.route("/admin/report-status/<task_id>", methods=["GET"])
+@jwt_required()
+def get_admin_report_status(task_id):
+    user_id = get_jwt_identity()
+    admin = SystemUser.query.get(int(user_id))
+
+    if admin.system_user_role != "admin":
+        return jsonify({"msg": "Admin access required"}), 403
+
+    task = AsyncResult(task_id, app=celery)
+
+    if task.state == "SUCCESS":
+        return jsonify({
+            "status": "done",
+            "download_url": f"/admin/download-report/{task.result}"
+        })
+    elif task.state == "FAILURE":
+        return jsonify({"status": "failed"})
+    else:
+        return jsonify({"status": "pending"})
+
+
+@app.route("/admin/download-report/<filename>", methods=["GET"])
+@jwt_required()
+def admin_download_report(filename):
+    return send_from_directory(
+        directory="reports",
+        path=filename,
+        as_attachment=True
+    )
+
+
+
+
+
+
+
 
 @app.route("/registration", methods=["POST"])
 def registration():
@@ -473,7 +537,7 @@ def registration():
         gender=gender,
         system_user_role=role.lower(),
 
-        approve=False if role.lower() == "company"
+        approve=False if role.lower() == "company" 
         else True       # company ko admin approve krega
     )
     db.session.add(new_user)
@@ -554,9 +618,6 @@ def create_company_profile():
         existing.des = data.get("des", existing.des)
         db.session.commit()
 
-        # profile update pe cache clear kro
-        clear_cache("company_profile_*")
-
         return jsonify({"message": "Company profile updated"}), 200
 
     company = CompanyProfile(
@@ -577,14 +638,6 @@ def create_company_profile():
 @jwt_required()
 def get_company_profile():
     user_id = int(get_jwt_identity())
-
-    # cache check kro pehle
-    cache_key = f"company_profile_{user_id}"
-    cached = get_cache(cache_key)
-
-    if cached:
-        return jsonify(cached), 200
-
     user = SystemUser.query.get(user_id)
 
     company = CompanyProfile.query.filter_by(user_id=user_id).first()
@@ -603,20 +656,24 @@ def get_company_profile():
             "has_profile": False
         }), 200
 
-    result = {
-        "company_name": company.company_name or "",
-        "industry": company.industry or "",
-        "location": company.location or "",
-        "website": company.website or "",
-        "des": company.des or "",
-        "comp_size": company.comp_size or "",
+    return jsonify({
+        "company_name": company.company_name
+          or "",
+        "industry": company.industry
+          or "",
+        "location": company.location 
+        or "",
+        "website": company.website
+          or "",
+        "des": company.des
+          or "",
+
+
+        "comp_size": company.comp_size 
+        or "",
         "has_profile": True
-    }
 
-    # cache mein store kro
-    set_cache(cache_key, result)
-
-    return jsonify(result), 200
+    }), 200
 
 
 @app.route("/company/jobs", methods=["GET"])
@@ -645,14 +702,14 @@ def get_company_jobs():
             "job_type": job.job_type,
             "eligibility": job.eligibility,
 
-            "deadline": job.deadline.strftime("%Y-%m-%d")
+            "deadline": job.deadline.strftime("%Y-%m-%d") 
             if job.deadline
-
+            
             else "",
             "approve": job.approve,
 
             "closed": job.closed,
-            "created_at": job.create.strftime("%d-%m-%Y")
+            "created_at": job.create.strftime("%d-%m-%Y") 
             if job.create else "",
             "applications_count": apps_count
         })
@@ -698,11 +755,6 @@ def create_job():
     )
     db.session.add(new_job)
     db.session.commit()
-
-    # naya job aaya toh jobs cache clear kro
-    clear_cache("student_jobs_*")
-    clear_cache("student_companies_*")
-
     return jsonify({"message": "Job posted successfully! Waiting for admin approval."}), 201
 
 
@@ -727,17 +779,11 @@ def company_drive_applications(drive_id):
     for app in apps:
         student = StudentProfile.query.get(app.student_id)
         student_user = SystemUser.query.get(student.user_id) if student else None
-
-        # interview schedule h is student ka iske liye
-        interview = InterviewSchedule.query.filter_by(
-            application_id=app.id
-        ).first()
-
         result.append({
             "id": app.id,
-            "student_name": student_user.name if student_user
+            "student_name": student_user.name if student_user 
             else "Unknown",
-            "student_email": student_user.email_address
+            "student_email": student_user.email_address 
             if student_user
               else "",
             "department": student.department or "",
@@ -748,14 +794,7 @@ def company_drive_applications(drive_id):
               or "",
             "status": app.status,
 
-            "apply_date": app.apply.strftime("%d/%m/%Y") if app.apply else "",
-
-            # interview info bhi attach kro agar schedule h
-            "interview_date": interview.interview_date.strftime("%d/%m/%Y")
-            if interview and interview.interview_date else None,
-            "interview_time": interview.interview_time if interview else None,
-            "interview_mode": interview.interview_mode if interview else None,
-            "salary_offered": interview.salary_offered if interview else None,
+            "apply_date": app.apply.strftime("%d/%m/%Y") if app.apply else ""
         })
 
     return jsonify({"applications": result, "job_title": job.title}), 200
@@ -792,121 +831,6 @@ def update_application_status(app_id):
     return jsonify({"message": f"Status updated to {new_status}"}), 200
 
 
-# interview schedule karne ka route - company set kregi
-@app.route("/company/application/<int:app_id>/schedule-interview", methods=["POST"])
-@jwt_required()
-def schedule_interview(app_id):
-    user_id = int(get_jwt_identity())
-    company = CompanyProfile.query.filter_by(user_id=user_id).first()
-
-    if not company:
-        return jsonify({"msg": "Unauthorized"}), 403
-
-    data = request.get_json()
-
-    app = Application.query.get(app_id)
-
-    if not app:
-        return jsonify({"msg": "Application not found"}), 404
-
-    job = Job.query.get(app.job_id)
-
-    if not job or job.company_id != company.id:
-        return jsonify({"msg": "Unauthorized"}), 403
-
-    # date parse kro
-    try:
-        int_date = datetime.strptime(data.get("interview_date"), "%Y-%m-%d").date()
-
-    except:
-        return jsonify({"msg": "Date format YYYY-MM-DD hona chahiye"}), 400
-
-    # pehle se schedule h kya
-    existing = InterviewSchedule.query.filter_by(application_id=app_id).first()
-
-    if existing:
-        # update krdo
-        existing.interview_date = int_date
-        existing.interview_time = data.get("interview_time", existing.interview_time)
-        existing.interview_mode = data.get("interview_mode", existing.interview_mode)
-        existing.venue          = data.get("venue", existing.venue)
-        existing.meet_link      = data.get("meet_link", existing.meet_link)
-        existing.salary_offered = data.get("salary_offered", existing.salary_offered)
-        existing.reminder_sent  = False  # dobara reminder bhejne ke liye reset
-        db.session.commit()
-
-    else:
-        # naya schedule banana
-        new_schedule = InterviewSchedule(
-            application_id=app_id,
-            student_id=app.student_id,
-            job_id=app.job_id,
-            interview_date=int_date,
-            interview_time=data.get("interview_time", ""),
-            interview_mode=data.get("interview_mode", "Online"),
-            venue=data.get("venue", ""),
-            meet_link=data.get("meet_link", ""),
-            salary_offered=data.get("salary_offered", "")
-        )
-        db.session.add(new_schedule)
-        db.session.commit()
-
-        existing = new_schedule
-
-    # celery task schedule kro reminder ke liye
-    # 1 din pehle reminder jayega - abhi turant bhej rha testing ke liye
-    send_interview_reminder.delay(existing.id)
-
-    return jsonify({"message": "Interview scheduled! Student ko reminder bheja jayega."}), 200
-
-
-# company apne placements ka csv export trigger krega
-@app.route("/company/export-placements", methods=["POST"])
-@jwt_required()
-def company_export_placements():
-    user_id = int(get_jwt_identity())
-
-    # export job create kro db mein
-    exp_job = ExportJob(
-        user_id=user_id,
-        export_type="placements",
-        status="pending"
-    )
-    db.session.add(exp_job)
-    db.session.commit()
-
-    # celery task trigger kro
-    task = export_csv_task.delay(exp_job.id, user_id, "placements")
-
-    # task id save kro
-    exp_job.task_id = task.id
-    db.session.commit()
-
-    return jsonify({
-        "msg": "Export shuru ho gaya! Thodi der mein taiyar hoga.",
-        "export_id": exp_job.id
-    }), 202
-
-
-# export status check krna
-@app.route("/export-status/<int:export_id>", methods=["GET"])
-@jwt_required()
-def check_export_status(export_id):
-    user_id = int(get_jwt_identity())
-
-    exp_job = ExportJob.query.get(export_id)
-
-    if not exp_job or exp_job.user_id != user_id:
-        return jsonify({"msg": "Export nhi mila"}), 404
-
-    return jsonify({
-        "status": exp_job.status,
-        "export_id": exp_job.id,
-        "file_ready": exp_job.status == "done",
-        "created_at": exp_job.created_at.strftime("%d/%m/%Y %H:%M") if exp_job.created_at else ""
-    }), 200
-
-
 @app.route("/company/drive/<int:drive_id>/complete", methods=["POST"])
 @jwt_required()
 def company_complete_drive(drive_id):
@@ -927,6 +851,7 @@ def company_complete_drive(drive_id):
 
 
 @app.route("/company/dashboard_stats", methods=["GET"])
+@cache.cached(timeout=120)
 @jwt_required()
 def company_dashboard_stats():
     user_id = int(get_jwt_identity())
@@ -954,14 +879,9 @@ def company_dashboard_stats():
 
 @app.route("/student/jobs", methods=["GET"])
 @jwt_required()
+@cache.cached(timeout=60)  # cache for 60 sec
+
 def get_jobs():
-    # cache check kro pehle - yeh endpoint bahut zyada call hota h
-    cache_key = "student_jobs_all"
-    cached = get_cache(cache_key)
-
-    if cached:
-        return jsonify(cached), 200
-
     # sirf open aur approved jobs dikhao
     jobs = Job.query.filter_by(closed=False, approve=True).all()
     result = []
@@ -983,7 +903,7 @@ def get_jobs():
             "title": job.title,
             "salary": job.salary,
             "deadline": job.deadline.strftime("%Y-%m-%d")
-              if job.deadline
+              if job.deadline 
               else "",
             "company_id": company.id,
             "company_name": company.company_name,
@@ -992,22 +912,12 @@ def get_jobs():
             "job_type": job.job_type or "",
         })
 
-    # cache mein store kro
-    set_cache(cache_key, result)
-
     return jsonify(result), 200
 
 
 @app.route("/student/companies", methods=["GET"])
 @jwt_required()
 def get_companies():
-    # companies bhi cache krna h - bahut hit hoti h ye endpoint
-    cache_key = "student_companies_all"
-    cached = get_cache(cache_key)
-
-    if cached:
-        return jsonify(cached), 200
-
     companies = CompanyProfile.query.all()
     result = []
 
@@ -1032,21 +942,12 @@ def get_companies():
                  or "",
             })
 
-    set_cache(cache_key, result)
-
     return jsonify(result), 200
 
 
 @app.route("/student/company/<int:id>", methods=["GET"])
 @jwt_required()
 def company_details(id):
-    # individual company bhi cache ho
-    cache_key = f"company_detail_{id}"
-    cached = get_cache(cache_key)
-
-    if cached:
-        return jsonify(cached), 200
-
     company = CompanyProfile.query.get(id)
 
     if not company:
@@ -1064,14 +965,14 @@ def company_details(id):
             "salary": job.salary,
             "job_type": job.job_type,
             "eligibility": job.eligibility,
-            "deadline": job.deadline.strftime("%Y-%m-%d")
+            "deadline": job.deadline.strftime("%Y-%m-%d") 
             if job.deadline
               else "",
             "location": company.location,
         }
         )
 
-    result = {
+    return jsonify({
         "company_name": company.company_name,
         "industry": company.industry,
         "location": company.location,
@@ -1081,11 +982,7 @@ def company_details(id):
         "comp_size": company.comp_size,
 
         "jobs": job_list
-    }
-
-    set_cache(cache_key, result, ttl=180)  # 3 min cache company detail ke liye
-
-    return jsonify(result)
+    })
 
 
 @app.route("/student/apply/<int:job_id>", methods=["POST"])
@@ -1125,26 +1022,15 @@ def my_applications():
     for app in apps:
         job = Job.query.get(app.job_id)
         company = CompanyProfile.query.get(job.company_id) if job else None
-
-        # interview info bhi attach kro agar schedule h
-        interview = InterviewSchedule.query.filter_by(application_id=app.id).first()
-
         result.append({
             "app_id": app.id,
             "job_title": job.title if job else "Unknown",
             "job_id": app.job_id,
-            "company_name": company.company_name
+            "company_name": company.company_name 
             if company else "Unknown",
             "status": app.status,
             "date": app.apply.strftime("%d-%m-%Y") if app.apply
-              else "",
-
-            # interview details
-            "interview_date": interview.interview_date.strftime("%d/%m/%Y")
-            if interview and interview.interview_date else None,
-            "interview_time": interview.interview_time if interview else None,
-            "interview_mode": interview.interview_mode if interview else None,
-            "salary_offered": interview.salary_offered if interview else None,
+              else ""
         })
 
     return jsonify(result)
@@ -1170,7 +1056,7 @@ def student_profile():
         "skills": student.skills
           or "",
         "education": student.education or "",
-        "resume": student.resume
+        "resume": student.resume 
         or ""
     }), 200
 
@@ -1195,33 +1081,7 @@ def update_student_profile():
     return jsonify({"message": "Profile updated successfully"}), 200
 
 
-# student apni applications ka csv export krega
-@app.route("/student/export-applications", methods=["POST"])
-@jwt_required()
-def student_export_applications():
-    user_id = int(get_jwt_identity())
-
-    exp_job = ExportJob(
-        user_id=user_id,
-        export_type="applications",
-        status="pending"
-    )
-    db.session.add(exp_job)
-    db.session.commit()
-
-    # celery task trigger kro
-    task = export_csv_task.delay(exp_job.id, user_id, "applications")
-
-    exp_job.task_id = task.id
-    db.session.commit()
-
-    return jsonify({
-        "msg": "Export shuru ho gaya! Thodi der mein taiyar hoga.",
-        "export_id": exp_job.id
-    }), 202
-
-
-# ADMIN
+# ADMIN 
 
 @app.route("/admin/profile", methods=["GET"])
 @jwt_required()
@@ -1229,8 +1089,7 @@ def admin_profile():
     user_id = int(get_jwt_identity())
     user = SystemUser.query.get(user_id)
 
-    if user.system_user_role != "admin":
-        return jsonify({"msg": "Admin access required"}), 403
+    
 
     return jsonify({"name": user.name, "email": user.email_address})
 
@@ -1244,25 +1103,14 @@ def admin_stats():
     if admin.system_user_role != "admin":
         return jsonify({"msg": "Admin access required"}), 403
 
-    # stats bhi cache krlo - bar bar hit hoti h
-    cache_key = "admin_stats"
-    cached = get_cache(cache_key)
-
-    if cached:
-        return jsonify(cached), 200
-
-    result = {
+    return jsonify({
         "total_companies": SystemUser.query.filter_by(system_user_role="company").count(),
         "total_students": SystemUser.query.filter_by(system_user_role="student").count(),
         "total_drives": Job.query.filter_by(closed=False).count(),
 
         "total_applications": Application.query.count(),
         "total_pending_jobs": Job.query.filter_by(approve=False, closed=False).count()
-    }
-
-    set_cache(cache_key, result, ttl=120)  # 2 min cache stats ke liye
-
-    return jsonify(result)
+    })
 
 
 @app.route("/admin/companies", methods=["GET"])
@@ -1284,7 +1132,7 @@ def get_all_companies():
             "user_id": user.id,
             "company_name": company.company_name if company else user.name,
             "email": user.email_address,
-            "industry": company.industry
+            "industry": company.industry 
             if company else "",
             "location": company.location
               if company else "",
@@ -1312,15 +1160,16 @@ def get_all_students():
         result.append({
             "id": stu.id,
             "user_id": stu.user_id,
-            "name": user.name
+            "name": user.name 
             if user
               else "",
             "email": user.email_address if user
+
               else "",
             "department": stu.department or "",
             "cgpa": stu.cgpa or "",
             "skills": stu.skills or "",
-            "blacklisted": user.is_blacklisted
+            "blacklisted": user.is_blacklisted 
             if user else False
         })
 
@@ -1346,14 +1195,18 @@ def get_pending_companies():
             "id": user.id,
             "company_name": company.company_name if company else user.name,
             "email": user.email_address,
-            "industry": company.industry if company else "",
-            "location": company.location if company else ""
+            "industry": company.industry if company 
+            else "",
+            "location": company.location if company 
+            
+            else ""
         })
 
     return jsonify(result)
 
 
 @app.route("/admin/approve-company/<int:user_id>", methods=["POST"])
+
 @jwt_required()
 def approve_company(user_id):
     admin_id = int(get_jwt_identity())
@@ -1369,9 +1222,6 @@ def approve_company(user_id):
 
     user.approve = True
     db.session.commit()
-
-    # approve ke baad stats cache clear kro
-    clear_cache("admin_stats")
 
     return jsonify({"message": "Company approved successfully"})
 
@@ -1402,11 +1252,6 @@ def toggle_blacklist(user_id):
 
     db.session.commit()
 
-    # blacklist pe cache bhi clear kro
-    clear_cache("student_jobs_*")
-    clear_cache("student_companies_*")
-    clear_cache("admin_stats")
-
     status = "blacklisted" if user.is_blacklisted else "removed from blacklist"
     return jsonify({"message": f"User {status} successfully", "blacklisted": user.is_blacklisted})
 
@@ -1429,10 +1274,10 @@ def get_pending_jobs():
         result.append({
             "id": job.id,
             "title": job.title,
-            "salary": job.salary
+            "salary": job.salary 
             or "",
             "job_type": job.job_type or "",
-            "company_name": company.company_name if company
+            "company_name": company.company_name if company 
             else "Unknown",
             "created_at": job.create.strftime("%d-%m-%Y") if job.create
               else ""
@@ -1443,10 +1288,8 @@ def get_pending_jobs():
 
 @app.route("/admin/approve-job/<int:job_id>", methods=["POST"])
 @jwt_required()
-
 def approve_job(job_id):
     user_id = int(get_jwt_identity())
-
     admin = SystemUser.query.get(user_id)
 
     if admin.system_user_role != "admin":
@@ -1459,12 +1302,6 @@ def approve_job(job_id):
 
     job.approve = True
     db.session.commit()
-
-    # approve ke baad student wala cache refresh kro
-    clear_cache("student_jobs_*")
-    clear_cache("student_companies_*")
-    clear_cache("admin_stats")
-
     return jsonify({"message": "Job approved"}), 200
 
 
@@ -1486,10 +1323,6 @@ def reject_job(job_id):
     Application.query.filter_by(job_id=job_id).delete()
     db.session.delete(job)
     db.session.commit()
-
-    clear_cache("student_jobs_*")
-    clear_cache("admin_stats")
-
     return jsonify({"message": "Job rejected and deleted"}), 200
 
 
@@ -1512,7 +1345,7 @@ def get_ongoing_drives():
             "sr_no": idx,
             "id": drive.id,
             "drive_name": drive.title,
-            "company_name": company.company_name
+            "company_name": company.company_name 
             if company else "Unknown",
             "applications": apps_count,
             "approved": drive.approve
@@ -1545,13 +1378,13 @@ def get_drive_details(drive_id):
         "salary": drive.salary,
         "job_type": drive.job_type,
         "eligibility": drive.eligibility,
-        "location": company.location
+        "location": company.location 
         if company
           else "N/A",
-        "company_name": company.company_name
-        if company
+        "company_name": company.company_name 
+        if company 
         else "Unknown",
-        "posted_date": drive.create.strftime("%d/%m/%Y")
+        "posted_date": drive.create.strftime("%d/%m/%Y") 
         if drive.create else "N/A",
         "deadline": drive.deadline.strftime("%d/%m/%Y") if drive.deadline else "N/A"
     })
@@ -1573,9 +1406,6 @@ def complete_drive(drive_id):
 
     drive.closed = True
     db.session.commit()
-
-    clear_cache("admin_stats")
-
     return jsonify({"message": "Drive marked as completed"})
 
 
@@ -1600,12 +1430,12 @@ def get_all_applications():
             "sr_no": idx,
             "id": app.id,
             "student_name": student_user.name if student_user
-
+             
               else "Unknown",
             "drive_name": job.title if job else "Unknown",
-            "company_name": company.company_name if company
+            "company_name": company.company_name if company 
             else "Unknown",
-            "date": app.apply.strftime("%d/%m/%Y")
+            "date": app.apply.strftime("%d/%m/%Y") 
             if app.apply else "",
             "status": app.status
         })
@@ -1632,62 +1462,26 @@ def get_application_details(app_id):
     job = Job.query.get(app.job_id)
     company = CompanyProfile.query.get(job.company_id) if job else None
 
-    # interview schedule bhi attach kro agar h
-    interview = InterviewSchedule.query.filter_by(application_id=app_id).first()
-
     return jsonify({
-        "student_name": student_user.name
-        if student_user
+        "student_name": student_user.name 
+        if student_user 
         else "Unknown",
         "student_email": student_user.email_address
           if student_user else "",
         "department": student.department if student else "",
-        "cgpa": student.cgpa
+        "cgpa": student.cgpa 
         if student else "",
         "skills": student.skills if student else "",
         "resume": student.resume if student else "",
-        "drive_name": job.title
+        "drive_name": job.title 
         if job else "",
         "job_title": job.title if job
           else "",
         "company_name": company.company_name if company
           else "",
         "apply_date": app.apply.strftime("%d/%m/%Y") if app.apply else "",
-        "status": app.status,
-
-        # interview details agar schedule h
-        "interview_date": interview.interview_date.strftime("%d/%m/%Y")
-        if interview and interview.interview_date else None,
-        "interview_time": interview.interview_time if interview else None,
-        "interview_mode": interview.interview_mode if interview else None,
-        "venue": interview.venue if interview else None,
-        "meet_link": interview.meet_link if interview else None,
-        "salary_offered": interview.salary_offered if interview else None,
+        "status": app.status
     })
-
-
-# admin monthly placement report trigger krega
-@app.route("/admin/generate-report/<int:company_id>", methods=["POST"])
-@jwt_required()
-def trigger_placement_report(company_id):
-    user_id = int(get_jwt_identity())
-    admin = SystemUser.query.get(user_id)
-
-    if admin.system_user_role != "admin":
-        return jsonify({"msg": "Admin access required"}), 403
-
-    data = request.get_json() or {}
-    month = data.get("month", datetime.now().month)
-    year  = data.get("year", datetime.now().year)
-
-    # celery task trigger kro
-    task = generate_placement_report.delay(company_id, month, year)
-
-    return jsonify({
-        "msg": "Report generate ho rha h background mein",
-        "task_id": task.id
-    }), 202
-
 
 if __name__ == '__main__':
     with app.app_context():
@@ -1706,7 +1500,6 @@ if __name__ == '__main__':
             )
             db.session.add(admin_db)
             db.session.commit()
-            print("Admin created: admin@placement.com / admin123")
-            #
-#
+           
+
     app.run(debug=True, use_reloader=False, port=5001)
